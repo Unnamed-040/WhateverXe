@@ -628,6 +628,12 @@ private:
 	bool tglGMBusReady {false};
 	mach_vm_address_t orgTGLGMBus {};
 	mach_vm_address_t orgTGLRegisterRead {}, tglGMBusFunction {};
+	bool tglSkipGPUTicks {};
+	bool tglSynthGPUTicks {};
+	bool tglNativeGPUTicks {};
+	uint32_t tglGPUTicksIntercepted {};
+	bool tglhTraceEnabled {};
+	uint32_t tglhTraceMMIO {};
 	static uint32_t wrapTGLRegisterRead(void *access, unsigned long reg);
 	static uint32_t wrapTGLGMBus(void *controller, uint32_t bus, uint32_t speed, void *request);
 	bool tglTopologyReady {false};
@@ -786,6 +792,9 @@ private:
 	mach_vm_address_t orgTGLPortTraining {}, orgTGLPathLookup {}, orgTGLFreePath {};
 	mach_vm_address_t orgTGLLightUpDP {}, orgTGLDisableDisplay {}, orgTGLEnablePipe {};
 	mach_vm_address_t orgTGLReadAUX {}, orgTGLWriteAUX {}, orgTGLI2CAUX {};
+	bool tglOptionalPanelRateReady {};
+	uint32_t tglOptionalPanelAUXBusy {};
+	bool tglOptionalPanelPort(void *port) const;
 	bool tglBootstrapAUXReady {};
 	static uint32_t wrapTGLPortTraining(void *port, void *request);
 	static void *wrapTGLPathLookup(void *port);
@@ -799,6 +808,7 @@ private:
 	mach_vm_address_t orgTGLFreeResources {}, orgTGLFreePathResources {}, orgTGLAllocateResources {};
 	mach_vm_address_t orgTGLFBDisable {}, orgTGLReleaseResources {}, orgTGLCommitResources {};
 	mach_vm_address_t orgTGLAttachPath {}, orgTGLTestResources {};
+	mach_vm_address_t orgTGLSetupDisplayTiming {}, orgTGLHWSetMode {};
 	static void wrapTGLFreeResources(void *fb);
 	static void wrapTGLFreePathResources(void *fb, void *path);
 	static bool wrapTGLAllocateResources(void *fb);
@@ -807,6 +817,8 @@ private:
 	static uint32_t wrapTGLCommitResources(void *controller, void *request, void *output);
 	static uint32_t wrapTGLTestResources(void *controller, void *request, void *output);
 	static void wrapTGLAttachPath(void *fb, void *path);
+	static void wrapTGLSetupDisplayTiming(void *fb, const void *timing, void *outTiming);
+	static uint32_t wrapTGLHWSetMode(void *controller, void *fb, void *path, const void *timing);
 	mach_vm_address_t orgTGLAllocatePathResources {}, orgTGLAddPath {};
 	static bool wrapTGLAllocatePathResources(void *fb, uint32_t portIndex, uint32_t stream);
 	static void *wrapTGLAddPath(void *fb, uint32_t pipe);

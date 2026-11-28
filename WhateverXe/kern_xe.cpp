@@ -4453,10 +4453,26 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     return ready;
 }
 
+__attribute__((noinline))
+static void tglhTraceKernelLog(uint32_t mode, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f) {
+	if (mode == 0) {
+		IOLog("WhateverXe   tglh: @ profile phys=0x%x eff=0x%x rev=%u tglReq=%u smallGT=%u gt2=%u\n", a, b, c, d, e, f);
+	} else if (mode == 1) {
+		IOLog("WhateverXe   tglh: @ kernel phys=0x%x eff=0x%x rev=%u smallGT=%u/%u gt2=%u\n", a, b, c, d, e, f);
+	} else {
+		IOLog("WhateverXe   tglh: @ kernel dvmt_en=%u dvmt_bytes=0x%x pool=0x%x vm=%u mmio_uc=%u accelReq=%u\n", a, b, c, d, e, f);
+	}
+	IODelay(1500);
+}
+
 void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	// This must precede tglLoadHDMIWiring, tglPrepareMMIOUC and TGL FIA reads.
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
+	tglhTraceEnabled = checkKernelArgument("-wex-tglh-trace");
+	if (tglhTraceEnabled)
+		tglhTraceKernelLog(0, xeProfile.identity, xeProfile.effectiveIdentity, xeProfile.revision,
+			tglRequested, display12SmallGTDetected, tglGT2Detected);
     // ADLP_LOAD_ONLY_KERNEL: do not enter TGL MMIO/FIA, bootstrap or VM setup.
     const auto physicalEntry=XELP::deviceEntry(xeProfile.identity);
     adlpLoadOnly=physicalEntry && xeProfile.mobileDisplay13() &&
@@ -4589,6 +4605,12 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 		tglActive = currentFramebuffer == &kextIntelTGLFb && pci &&
 			xeProfile.admitted() && xeProfile.display==XELP::Display::XeD;
 		if (tglActive) {
+			tglSkipGPUTicks = checkKernelArgument("-wex-skip-gputicks");
+			tglSynthGPUTicks = checkKernelArgument("-wex-synth-gputicks");
+			tglNativeGPUTicks = checkKernelArgument("-wex-native-gputicks");
+			if (tglhTraceEnabled)
+				tglhTraceKernelLog(1, xeProfile.identity, xeProfile.effectiveIdentity, xeProfile.revision,
+					display12SmallGTDetected, display12SmallGTReady, tglGT2Detected);
 			// Read immutable firmware and board overrides before hook selection.
             xelpReadFirmware(pci);
 			tglLoadHDMIWiring(pci);
@@ -4626,6 +4648,10 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 				}
 			}
 			SYSLOG("igfx", "TGL donor path enabled for PCI 8086:%04x, platform 9A490000", pci->configRead16(2));
+			if (tglhTraceEnabled)
+				tglhTraceKernelLog(2, modDVMTCalcFix.enabled, modDVMTCalcFix.bytes(),
+					framebufferPatchFlags.bits.FPFStolenMemorySize ? framebufferPatch.fStolenMemorySize : 0U,
+					tglVM.enabled, tglMMIOUCRouted, tglAcceleratorRequested);
 		} else {
 			SYSLOG("igfx", "TGL experiment rejected: kernel or physical PCI identity mismatch");
 		}
@@ -13032,6 +13058,11 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// r201: resource/copy diagnostics are absent, not admission requirements.
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLResourceDiagnosticsRemoved",true);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLAcceleratorAdmissionReady", tglAcceleratorReady);
+			if (tglhTraceEnabled) {
+				IOLog("WhateverXe   tglh: @ accel-init ready=%u res=%u sku=%u urb=%u guc=%u host=%u\n",
+					tglAcceleratorReady, resourcesReady, skuReady, urbReady, gucOK, hostOK);
+				IODelay(1500);
+			}
 			patcher.clearError();
    tglRecordStartOrder(2,nullptr);
 			return true;
@@ -13480,6 +13511,14 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 			tglConnectionImageSize = size;
 			tglConnectionLock = IOSimpleLockAlloc();
 
+			if (!orgTGLRegisterRead) {
+				KernelPatcher::RouteRequest readObserve(
+					"__ZN31AppleIntelRegisterAccessManager14ReadRegister32Em", wrapTGLRegisterRead, orgTGLRegisterRead);
+				const bool readRouted = patcher.routeMultiple(index, &readObserve, 1, address, size);
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLReadRegister32Routed", readRouted);
+				patcher.clearError();
+			}
+
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLPlatformNVRAMABIReady", tglPlatformNVRAMReady);
 			if (tglHDMIB) {
 				// r319: the donor's combo PLL tables still contain ICL MMIO
@@ -13581,9 +13620,12 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				tglGMBusFunction = fn;
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLGMBusResetPatch", resetReady);
 				patcher.clearError();
-				KernelPatcher::RouteRequest readObserve(
-					"__ZN31AppleIntelRegisterAccessManager14ReadRegister32Em", wrapTGLRegisterRead, orgTGLRegisterRead);
-				const bool readRouted = patcher.routeMultiple(index, &readObserve, 1, address, size);
+				bool readRouted = orgTGLRegisterRead != 0;
+				if (!orgTGLRegisterRead) {
+					KernelPatcher::RouteRequest readObserve(
+						"__ZN31AppleIntelRegisterAccessManager14ReadRegister32Em", wrapTGLRegisterRead, orgTGLRegisterRead);
+					readRouted = patcher.routeMultiple(index, &readObserve, 1, address, size);
+				}
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRouteGMBusStatus", readRouted);
 				patcher.clearError();
 				KernelPatcher::RouteRequest observe(
@@ -13946,9 +13988,17 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 			}
 			{
     const bool auxTrial=checkKernelArgument("-wex-tc-aux") && checkKernelArgument("-wex-tc-bootstrap");
+    const bool edpRateEnabled=!adlsDisplaySelected && XELP::displayAdapter(xeProfile.family)==XELP::DisplayAdapter::TGL &&
+        !xeProfile.overridden() && !checkKernelArgument("-wex-no-edp-rate");
     const uint32_t offsets[] {0x1CC72,0x1CEB0,0x1D2B6};
     const char *names[] {"__ZN14AppleIntelPort7readAUXEjPvj","__ZN14AppleIntelPort8writeAUXEjPvj","__ZN14AppleIntelPort13runI2COverAUXENS_11AUX_CommandEPjjh"};
     const uint8_t entries[3][16] {{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec},{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec},{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec}};
+    bool edpAuxKnown=edpRateEnabled && size>=0x1CEC0;
+    if(edpAuxKnown)for(unsigned i=0;i<2;++i){
+     const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,names[i],address,size);
+     edpAuxKnown&=fn==address+offsets[i] && !memcmp(reinterpret_cast<const void *>(address+offsets[i]),entries[i],16);
+    }
+    patcher.clearError();
     bool auxKnown=auxTrial && size>=0x1D2C6;
     if(auxKnown)for(unsigned i=0;i<3;++i){
      const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,names[i],address,size);
@@ -13967,6 +14017,8 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				const bool routed = patcher.routeMultiple(index, observations, arrsize(observations), address, size);
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRoutePathObservations", routed);
 				patcher.clearError();
+    tglOptionalPanelRateReady = edpAuxKnown && routed && orgTGLReadAUX && orgTGLWriteAUX;
+    IORegistryEntry::getRegistryRoot()->setProperty("TGLOptionalPanelRateReady", tglOptionalPanelRateReady);
     if(auxKnown && routed && orgTGLReadAUX && orgTGLWriteAUX){
      KernelPatcher::RouteRequest route(names[2],wrapTGLI2CAUX,orgTGLI2CAUX);
      tglBootstrapAUXReady=patcher.routeMultiple(index,&route,1,address,size);
@@ -14713,6 +14765,24 @@ void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLEDPTranscoderReady",ready);
 				patcher.clearError();
 			}
+			if (tglActive && !adlsDisplaySelected) {
+				const char *setupSym="__ZN21AppleIntelFramebuffer18setupDisplayTimingEPK29IODetailedTimingInformationV2PS0_";
+				const char *modeSym="__ZN31AppleIntelFramebufferController9hwSetModeEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2";
+				static const uint8_t setupEntry[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x81,0xEC,0xB0,0x00,0x00,0x00};
+				static const uint8_t modeEntry[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC,0x28,0x02,0x00,0x00};
+				const auto setupFn=patcher.solveSymbol(index,setupSym,address,size);
+				const auto modeFn=patcher.solveSymbol(index,modeSym,address,size);
+				const bool known=size>0x68900 && setupFn==address+0x6814C && modeFn==address+0x4F9D4 &&
+					!memcmp(reinterpret_cast<void *>(setupFn),setupEntry,sizeof(setupEntry)) &&
+					!memcmp(reinterpret_cast<void *>(modeFn),modeEntry,sizeof(modeEntry));
+				KernelPatcher::RouteRequest routes[] {
+					{setupSym,wrapTGLSetupDisplayTiming,orgTGLSetupDisplayTiming},
+					{modeSym,wrapTGLHWSetMode,orgTGLHWSetMode}
+				};
+				const bool ready=known && patcher.routeMultiple(index,routes,arrsize(routes),address,size);
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLSetupTimingGuardReady",ready);
+				patcher.clearError();
+			}
 }
 
 // Retain hwSetPanelPowerConfig's caller-serialization contract. The wrapper
@@ -15195,7 +15265,18 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
 
 	tglTimeEvent(22, 0, false, 0, 0);
 	SYSLOG("igfx", "TGL framebuffer start entered");
+	if (callbackXE->tglhTraceEnabled) {
+		IOLog("WhateverXe   tglh: @ pre-FBStart ctl=%p provider=%p panel=%u(%u) hdmi=%x combo=%x readReg=%p\n",
+			that, provider, callbackXE->firmwarePorts.panel.valid, callbackXE->firmwarePorts.panel.ddi,
+			callbackXE->tglHDMIB, callbackXE->tglComboDPMask,
+			reinterpret_cast<void *>(callbackXE->orgTGLRegisterRead));
+		IODelay(2000);
+	}
 	bool result = FunctionCast(wrapTGLFramebufferStart, callbackXE->orgFramebufferStart)(that, provider);
+	if (callbackXE->tglhTraceEnabled) {
+		IOLog("WhateverXe   tglh: @ post-FBStart result=%u\n", result);
+		IODelay(2000);
+	}
 	tglTimeEvent(22, 0, true, 0, result);
  tglRecordStartOrder(4,that,9,0,0,result);
 	tglFBIRQPublish();
@@ -15645,6 +15726,10 @@ void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint6
 		IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
 	}
 	SYSLOG("igfx", "TGL accel stage=%u done=%u result=%llx detail=%llx", stage, done, result, detail);
+	if (callbackXE->tglhTraceEnabled) {
+		IOLog("WhateverXe   tglh: @ accel stage=%u done=%u result=0x%llx detail=0x%llx\n", stage, done, result, detail);
+		IODelay(1500);
+	}
 	if (callbackXE->adlnDetected)
 		IOLog("AlderLakeN native stage=%u done=%u result=%llx detail=%llx\n",stage,done,result,detail);
 }
@@ -18375,14 +18460,79 @@ uint32_t XE::wrapTGLTopDDC(void *fb, int connection, uint32_t block, uint32_t ty
 	return r;
 }
 
+static bool tglhTraceMMIORegister(unsigned long reg) {
+	switch (reg) {
+		case 0x2910:
+		case 0x145960:
+		case 0x145944:
+		case 0x145948:
+		case 0x145998:
+		case 0x138108:
+		case 0x13814C:
+		case 0x1082C0:
+		case 0xD00:
+		case 0x9044:
+		case 0xA248:
+		case 0xA250:
+		case 0xA25C:
+		case 0x42000:
+		case 0x45404:
+		case 0x46010:
+		case 0x164280:
+		case 0x64000:
+		case 0x70008:
+			return true;
+		default:
+			return false;
+	}
+}
+
 uint32_t XE::wrapTGLRegisterRead(void *access, unsigned long reg) {
- if(comboClockAccess(access))reg=comboClockTransaction.translation.reg(reg,XELPComboClock::donorPC(callbackXE->framebufferClockImage,reinterpret_cast<uintptr_t>(__builtin_return_address(0))));
+	auto s = callbackXE;
+ if(comboClockAccess(access))reg=comboClockTransaction.translation.reg(reg,XELPComboClock::donorPC(s->framebufferClockImage,reinterpret_cast<uintptr_t>(__builtin_return_address(0))));
  const bool trace=tglTransitionRegister(reg);
  if(trace)tglTransitionRecord(35,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),0);
-	auto value = FunctionCast(wrapTGLRegisterRead, callbackXE->orgTGLRegisterRead)(access, reg);
- if(trace)tglTransitionRecord(35,true,access,reg,tglConnectionCaller(__builtin_return_address(0)),value);
 	const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-	auto s = callbackXE;
+	uint32_t traceSeq = UINT32_MAX;
+	if (s && s->tglhTraceEnabled && tglhTraceMMIORegister(reg)) {
+		const uint32_t seq = __sync_fetch_and_add(&s->tglhTraceMMIO, 1);
+		if (seq < 96) {
+			traceSeq = seq;
+			const auto relCaller = tglConnectionImage && caller >= tglConnectionImage ?
+				caller - tglConnectionImage : caller;
+			IOLog("WhateverXe   tglh: @ pre-mmio#%u reg=0x%lx caller=0x%llx\n",
+				traceSeq, reg, static_cast<unsigned long long>(relCaller));
+			IODelay(1500);
+		}
+	}
+	// On TGL-H GT1 (8086:9A60/9A68/9A70), reading GPU_TICKS (0x2910) inside
+	// AppleIntelFramebufferController::startGTHWAvgFreq/updateHWGTFreq/GPUBusynessTimerFired
+	// raises an unrecoverable machine check even while SafeForceWake(true, 7) is held.
+	// Intercept before touching MMIO: return 0 (donor zero-guard path) or monotonic 500 MHz ticks.
+	if (reg == 0x2910 && s && s->tglActive && !s->tglNativeGPUTicks &&
+	    (XELP::display12SmallGTDevice(s->xeProfile.identity) || s->tglSkipGPUTicks || s->tglSynthGPUTicks)) {
+		uint32_t synthetic = 0;
+		if (s->tglSynthGPUTicks && !s->tglSkipGPUTicks) {
+			uint64_t uptime = 0, ns = 0;
+			clock_get_uptime(&uptime);
+			absolutetime_to_nanoseconds(uptime, &ns);
+			synthetic = static_cast<uint32_t>(ns >> 1);
+			if (!synthetic) synthetic = 1;
+		}
+		if (__sync_add_and_fetch(&s->tglGPUTicksIntercepted, 1) == 1)
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLGPUTicksMode", synthetic ? 2ULL : 1ULL, 32);
+		if (traceSeq != UINT32_MAX) {
+			IOLog("WhateverXe   tglh: @ skip-mmio#%u reg=0x2910 synth=0x%x\n", traceSeq, synthetic);
+			IODelay(1500);
+		}
+		if (trace) tglTransitionRecord(35, true, access, reg, tglConnectionCaller(__builtin_return_address(0)), synthetic);
+		return synthetic;
+	}
+	auto value = FunctionCast(wrapTGLRegisterRead, s->orgTGLRegisterRead)(access, reg);
+	if (traceSeq != UINT32_MAX) {
+		IOLog("WhateverXe   tglh: @ post-mmio#%u reg=0x%lx val=0x%x\n", traceSeq, reg, value);
+	}
+ if(trace)tglTransitionRecord(35,true,access,reg,tglConnectionCaller(__builtin_return_address(0)),value);
 	// Only the qualified donor post-ACK fuse reads receive this bounded poll.
 	if(reg==0x42000) {
 		const auto mask=XELPDonor::powerWellFuseMask(s->tglPGFuseWaitFunction,caller);
@@ -18810,6 +18960,105 @@ uint32_t XE::wrapTGLConnectionAttr(void *fb, int connection, uint32_t attribute,
 	}
 	tglSnapshotFB(fb);
 	return r;
+}
+
+static bool tglTimingUsable(const void *timing, uint32_t &hAct, uint32_t &hBlk, uint32_t &vAct, uint32_t &vBlk, uint64_t &clk) {
+	if (!timing) return false;
+	auto t = static_cast<const uint8_t *>(timing);
+	memcpy(&clk, t + 0x28, sizeof(clk));
+	memcpy(&hAct, t + 0x40, sizeof(hAct));
+	memcpy(&hBlk, t + 0x44, sizeof(hBlk));
+	memcpy(&vAct, t + 0x50, sizeof(vAct));
+	memcpy(&vBlk, t + 0x54, sizeof(vBlk));
+	return clk > 0 && hAct > 0 && vAct > 1 && (hAct + hBlk) > 0 && (vAct + vBlk) > 1;
+}
+
+__attribute__((noinline))
+static void tglhLogSetupTiming(uint32_t fbIdx, uint32_t online, int32_t curMode, uint32_t commitCount, int32_t configIdx,
+		uint32_t pathCount, uint32_t inH, uint32_t inV, uint64_t inClk, uint32_t outH, uint32_t outV, uint32_t fbFlag) {
+	IOLog("WhateverXe   tglh: @ setupTiming fb=%u online=%u mode=0x%x commit=%u idx=%d paths=%u in=%ux%u@%llu out=%ux%u fbMode=%u\n",
+		fbIdx, online, static_cast<uint32_t>(curMode), commitCount, configIdx, pathCount,
+		inH, inV, static_cast<unsigned long long>(inClk), outH, outV, fbFlag);
+	IODelay(1500);
+}
+
+void XE::wrapTGLSetupDisplayTiming(void *fb, const void *timing, void *outTiming) {
+	if (!callbackXE || !callbackXE->tglActive || !fb || !timing || !outTiming) {
+		FunctionCast(wrapTGLSetupDisplayTiming, callbackXE->orgTGLSetupDisplayTiming)(fb, timing, outTiming);
+		return;
+	}
+	if (outTiming != timing)
+		memset(outTiming, 0, 0xA0);
+	FunctionCast(wrapTGLSetupDisplayTiming, callbackXE->orgTGLSetupDisplayTiming)(fb, timing, outTiming);
+
+	uint32_t inH = 0, inHB = 0, inV = 0, inVB = 0, outH = 0, outHB = 0, outV = 0, outVB = 0;
+	uint64_t inClk = 0, outClk = 0;
+	const bool inOk = tglTimingUsable(timing, inH, inHB, inV, inVB, inClk);
+	const bool outOk = tglTimingUsable(outTiming, outH, outHB, outV, outVB, outClk);
+	uint64_t fallback = 0;
+	if (!outOk) {
+		if (inOk && outTiming != timing) {
+			memcpy(outTiming, timing, 0xA0);
+			fallback = 1;
+		} else {
+			fallback = 2;
+		}
+	}
+
+	auto b = static_cast<const uint8_t *>(fb);
+	auto ctl = *reinterpret_cast<const uint8_t * const *>(b + 0x1D0);
+	uint32_t fbIdx = 0, commitCount = 0, pathCount = 0;
+	int32_t curMode = 0, configIdx = -1;
+	memcpy(&fbIdx, b + 0x1DC, sizeof(fbIdx));
+	memcpy(&commitCount, b + 0x209, sizeof(commitCount));
+	memcpy(&configIdx, b + 0x3FD8, sizeof(configIdx));
+	memcpy(&pathCount, b + (configIdx == -1 ? 0x49E8 : 0x4A00), sizeof(pathCount));
+	memcpy(&curMode, b + 0x4250, sizeof(curMode));
+	uint16_t inEnc = 0, inBpc = 0;
+	auto tp = static_cast<const uint8_t *>(timing);
+	memcpy(&inEnc, tp + 0x88, sizeof(inEnc));
+	memcpy(&inBpc, tp + 0x8A, sizeof(inBpc));
+	const uint64_t online = b[0x1E0];
+	const uint64_t agdcFn = ctl && *reinterpret_cast<const uintptr_t *>(ctl + 0x1BF8) ? 1ULL : 0ULL;
+	const uint64_t agdcTgt = ctl && *reinterpret_cast<const uintptr_t *>(ctl + 0x1C00) ? 1ULL : 0ULL;
+
+	static uint32_t seq {};
+	uint64_t record[14] {
+		__sync_add_and_fetch(&seq, 1),
+		fbIdx,
+		(online << 8) | (agdcTgt << 1) | agdcFn,
+		static_cast<uint32_t>(curMode),
+		commitCount,
+		(static_cast<uint64_t>(static_cast<uint32_t>(configIdx)) << 32) | pathCount,
+		(static_cast<uint64_t>(inH) << 32) | inV,
+		(static_cast<uint64_t>(inHB) << 32) | inVB,
+		inClk,
+		(static_cast<uint64_t>(inEnc) << 16) | inBpc,
+		(static_cast<uint64_t>(outH) << 32) | outV,
+		(static_cast<uint64_t>(outHB) << 32) | outVB,
+		outClk,
+		fallback
+	};
+	IORegistryEntry::getRegistryRoot()->setProperty("TGLSetupTimingLast", record, sizeof(record));
+	if (fallback && callbackXE->tglhTraceEnabled)
+		tglhLogSetupTiming(fbIdx, static_cast<uint32_t>(online), curMode, commitCount, configIdx, pathCount,
+			inH, inV, inClk, outH, outV, static_cast<uint32_t>(fallback));
+}
+
+uint32_t XE::wrapTGLHWSetMode(void *controller, void *fb, void *path, const void *timing) {
+	uint32_t h = 0, hb = 0, v = 0, vb = 0;
+	uint64_t clk = 0;
+	if (callbackXE && callbackXE->tglActive && !tglTimingUsable(timing, h, hb, v, vb, clk)) {
+		static uint32_t rejected {};
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLHWSetModeRejectedZero", __sync_add_and_fetch(&rejected, 1), 32);
+		if (callbackXE->tglhTraceEnabled) {
+			IOLog("WhateverXe   tglh: @ hwSetMode rejected zero timing h=%u hb=%u v=%u vb=%u clk=%llu\n",
+				h, hb, v, vb, static_cast<unsigned long long>(clk));
+			IODelay(1500);
+		}
+		return 0xE00002C7U;
+	}
+	return FunctionCast(wrapTGLHWSetMode, callbackXE->orgTGLHWSetMode)(controller, fb, path, timing);
 }
 
 
@@ -20858,6 +21107,89 @@ void XE::wrapTGLEnablePipe(void *controller, void *fb, void *path, const void *t
 	tglObserveScanout(fb, nullptr, 3, true, 0);
 }
 
+// Generic VESA eDP 1.4 optional link-rate support (DPCD 0x001 == 0, rates in 0x010..0x01F,
+// selection in 0x115 LINK_RATE_SET). Handles eDP 1.4 internal panels (e.g. Sharp 4K / SHP14B8)
+// without hardcoding panel-specific caps; engages only when DPCD MAX_LINK_RATE reads 0.
+bool XE::tglOptionalPanelPort(void *port) const {
+    if (!tglOptionalPanelRateReady || !tglActive || xeProfile.overridden() ||
+        !port || !tglObservationController || !firmwarePorts.valid())
+        return false;
+    const auto &panel = firmwarePorts.panel;
+    if (!panel.valid || panel.ddi >= 2 || !(firmwarePorts.present & (1U << panel.ddi)) ||
+        !firmwarePorts.port[panel.ddi].internal() || !firmwarePorts.port[panel.ddi].dp())
+        return false;
+    const auto bytes = static_cast<uint8_t *>(port);
+    const auto config = Display13FBMemory::field<uint32_t *>(bytes, 0x548);
+    const auto access = Display13FBMemory::field<void *>(bytes, 0x578);
+    return config && config[0] == panel.ddi && config[2] == 0 && config[3] == 0 &&
+        !bytes[0x117] && access &&
+        access == Display13FBMemory::field<void *>(static_cast<uint8_t *>(tglObservationController), 0xC40);
+}
+
+namespace {
+constexpr uint32_t PanelLinkRate = 0x001;
+constexpr uint32_t PanelRateTable = 0x010;
+constexpr uint32_t PanelBandwidthSet = 0x100;
+constexpr uint32_t PanelRateSet = 0x115;
+
+// Convert a 16-bit DPCD 0x010..0x01F entry (200 kHz bit-rate units) to legacy 270 MHz multiple.
+uint8_t tglOptionalRateToLegacy(uint16_t raw) {
+    if (!raw || (raw % 1350U) != 0) return 0;
+    const uint32_t mult = raw / 1350U;
+    return (mult == 6 || mult == 10 || mult == 20 || mult == 30) ? static_cast<uint8_t>(mult) : 0;
+}
+
+template <typename Operation>
+bool tglOptionalPanelUsesTable(Operation read, uint8_t rates[16]) {
+    uint8_t cap[2] {};
+    if (read(0, cap, sizeof(cap)) || cap[0] < 0x12 || cap[1] != 0)
+        return false;
+    return !read(PanelRateTable, rates, 16);
+}
+
+uint8_t tglOptionalBestLegacy(const uint8_t rates[16]) {
+    uint8_t best = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        const uint16_t raw = static_cast<uint16_t>(static_cast<uint16_t>(rates[2 * i]) | (static_cast<uint16_t>(rates[2 * i + 1]) << 8));
+        const uint8_t leg = tglOptionalRateToLegacy(raw);
+        if (leg > best) best = leg;
+    }
+    return best;
+}
+
+uint8_t tglOptionalLegacyAt(const uint8_t rates[16], uint8_t index) {
+    if (index >= 8) return 0;
+    const uint16_t raw = static_cast<uint16_t>(static_cast<uint16_t>(rates[2 * index]) | (static_cast<uint16_t>(rates[2 * index + 1]) << 8));
+    return tglOptionalRateToLegacy(raw);
+}
+
+int tglOptionalIndexForLegacy(const uint8_t rates[16], uint8_t legacy) {
+    if (!legacy) return -1;
+    for (unsigned i = 0; i < 8; ++i) {
+        const uint16_t raw = static_cast<uint16_t>(static_cast<uint16_t>(rates[2 * i]) | (static_cast<uint16_t>(rates[2 * i + 1]) << 8));
+        if (tglOptionalRateToLegacy(raw) == legacy)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+class PanelAUXScope {
+    uint32_t *owned;
+public:
+    explicit PanelAUXScope(uint32_t &busy) : owned(nullptr) {
+        uint32_t idle = 0;
+        if (__atomic_compare_exchange_n(&busy, &idle, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            owned = &busy;
+    }
+    ~PanelAUXScope() {
+        if (owned) __atomic_store_n(owned, 0, __ATOMIC_RELEASE);
+    }
+    explicit operator bool() const { return owned != nullptr; }
+    PanelAUXScope(const PanelAUXScope &) = delete;
+    PanelAUXScope &operator=(const PanelAUXScope &) = delete;
+};
+}
+
 uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t length) {
 	auto caller = __builtin_return_address(0);
 	tglDPCDRecord(port, address, data, length, false, false, 0, caller);
@@ -20865,14 +21197,69 @@ uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t l
 		return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, address, data, length);
 	});
 	tglDPCDRecord(port, address, data, length, false, true, r, caller);
+	if (!r && data && ((address <= PanelLinkRate && length > PanelLinkRate - address) ||
+	                   (address == PanelBandwidthSet && length)) && callbackXE->tglOptionalPanelPort(port)) {
+	    PanelAUXScope scope(callbackXE->tglOptionalPanelAUXBusy);
+	    auto bytes = static_cast<uint8_t *>(data);
+	    const auto read = [&](uint32_t reg, void *buffer, uint32_t count) {
+	        return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, reg, buffer, count);
+	    };
+	    uint8_t rates[16] {};
+	    if (scope && !bytes[address == PanelBandwidthSet ? 0 : PanelLinkRate - address] &&
+	        tglOptionalPanelUsesTable(read, rates)) {
+	        if (address != PanelBandwidthSet) {
+	            if (const auto best = tglOptionalBestLegacy(rates))
+	                bytes[PanelLinkRate - address] = best;
+	        } else {
+	            uint8_t rate {};
+	            if (!read(PanelRateSet, &rate, 1))
+	                bytes[0] = tglOptionalLegacyAt(rates, rate & 7U);
+	        }
+	    }
+	}
 	return r;
 }
 
 uint32_t XE::wrapTGLWriteAUX(void *port, uint32_t address, void *data, uint32_t length) {
 	auto caller = __builtin_return_address(0);
 	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
-	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
-		return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, address, data, length);
+	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&]() -> uint32_t {
+	    const auto write = [&](uint32_t reg, void *buffer, uint32_t count) {
+	        return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, reg, buffer, count);
+	    };
+	    auto bytes = static_cast<uint8_t *>(data);
+	    if (address != PanelBandwidthSet || !bytes || !length || length > 16 ||
+	        !callbackXE->tglOptionalPanelPort(port))
+	        return write(address, data, length);
+	    PanelAUXScope scope(callbackXE->tglOptionalPanelAUXBusy);
+	    if (!scope) return static_cast<uint32_t>(kIOReturnBusy);
+	    const auto read = [&](uint32_t reg, void *buffer, uint32_t count) {
+	        return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, reg, buffer, count);
+	    };
+	    uint8_t rates[16] {};
+	    if (!tglOptionalPanelUsesTable(read, rates))
+	        return write(address, data, length);
+	    const auto index = tglOptionalIndexForLegacy(rates, bytes[0]);
+	    if (index < 0)
+	        return write(address, data, length);
+	    uint8_t rate {};
+	    if (const auto error = read(PanelRateSet, &rate, 1))
+	        return error;
+	    rate = (rate & 0xF8U) | static_cast<uint8_t>(index);
+	    if (const auto error = write(PanelRateSet, &rate, 1))
+	        return error;
+	    IODelay(100);
+	    uint8_t translated[16] {};
+	    memcpy(translated, bytes, length);
+	    translated[0] = 0;
+	    if (const auto error = write(address, translated, length))
+	        return error;
+	    if (const auto error = read(PanelRateSet, &rate, 1))
+	        return error;
+	    if ((rate & 7U) != static_cast<unsigned>(index))
+	        return static_cast<uint32_t>(kIOReturnIOError);
+	    IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLOptionalRateIndex", static_cast<uint32_t>(index), 32);
+	    return 0;
 	});
 	tglDPCDRecord(port, address, data, length, true, true, r, caller);
 	return r;
