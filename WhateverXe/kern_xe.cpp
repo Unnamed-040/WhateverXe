@@ -20213,7 +20213,7 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 	tglTrainingScopes.leave(token);
  tglAUXRecord(port,10,true,r,0,0);
 	SYSLOG("igfx", "TGL330 port-training return result=%x", r);
-	if (r && (tglhTraceEnabled || callbackXE->tglEDPFastsetRequested) && port) {
+	if (r && (callbackXE->tglhTraceEnabled || callbackXE->tglEDPFastsetRequested) && port) {
 		auto pb = static_cast<uint8_t *>(port);
 		uint8_t dp100[3] {}, dp202[6] {};
 		if (callbackXE->orgTGLReadAUX) {
