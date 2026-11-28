@@ -150,5 +150,10 @@
   "-wex-display13-offline": [],
   "-wex-dsi-hdmi-test": [],
   "-wex-dsi-power-test": [],
-  "-wex-no-edp": []
+  "-wex-no-edp": [],
+  "-wex-skip-gputicks": [],
+  "-wex-synth-gputicks": [],
+  "-wex-native-gputicks": [],
+  "-wex-no-edp-rate": [],
+  "-wex-tglh-trace": []
 }
