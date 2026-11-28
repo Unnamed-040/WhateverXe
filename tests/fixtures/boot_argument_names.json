@@ -155,5 +155,6 @@
   "-wex-synth-gputicks": [],
   "-wex-native-gputicks": [],
   "-wex-no-edp-rate": [],
-  "-wex-tglh-trace": []
+  "-wex-tglh-trace": [],
+  "-wex-tgl-edp-fastset": []
 }

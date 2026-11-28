@@ -4535,6 +4535,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
 	tglhTraceEnabled = checkKernelArgument("-wex-tglh-trace");
+	tglEDPFastsetRequested = checkKernelArgument("-wex-tgl-edp-fastset");
 	if (tglhTraceEnabled)
 		tglhTraceKernelLog(0, xeProfile.identity, xeProfile.effectiveIdentity, xeProfile.revision,
 			tglRequested, display12SmallGTDetected, tglGT2Detected);
@@ -4703,6 +4704,11 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
                         if (mmio->getLength() >= 0x164294) {
                             const auto read = [&](uint32_t reg) { return *reinterpret_cast<volatile uint32_t *>(base + reg); };
                             captureTGLBootPanels(read);
+                            if (tglEDPFastsetRequested || tglhTraceEnabled) {
+                                SYSLOG("igfx", "TGLBootGOP pw=%x conf=%x func=%x f2=%x buf=%x clk=%x tp=%x dsc=%x/%x mux=%x pll=%x ref=%x misc=%x tm=%x/%x",
+                                    read(0x45404), read(0x70008), read(0x60400), read(0x60404), read(0x64000), read(0x46140), read(0x60540),
+                                    read(0x78000), read(0x78004), read(0x164280), read(0x46010), read(0x51004), read(0x70030), read(0x60000), read(0x6000C));
+                            }
                         }
 
 						for (auto &reg : registers)
@@ -14008,7 +14014,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				const bool known = size >= 0x4fca1 + sizeof(call) && target == address + 0x4f044 &&
 					!memcmp(reinterpret_cast<void *>(address + 0x4fca1), call, sizeof(call));
 				patcher.clearError();
-				KernelPatcher::RouteRequest route(symbol, wrapTGLRetainedMode, orgTGLRetainedMode);
+				KernelPatcher::RouteRequest route(symbol, tglEDPFastsetRequested ? wrapTGLEDPFastsetMode : wrapTGLRetainedMode, orgTGLRetainedMode);
 				if (known && patcher.routeMultiple(index, &route, 1, address, size))
 					tglRetainedModeCaller = address + 0x4fca6;
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLRetainedHook", bool(tglRetainedModeCaller));
@@ -19284,6 +19290,114 @@ uint32_t XE::wrapTGLHWSetMode(void *controller, void *fb, void *path, const void
 	return FunctionCast(wrapTGLHWSetMode, callbackXE->orgTGLHWSetMode)(controller, fb, path, timing);
 }
 
+bool XE::wrapTGLEDPFastsetMode(void *controller, void *fb, void *path, void *params,
+                               const void *timing, void *scaler) {
+	using Display13FBMemory::field;
+	auto self = callbackXE;
+	const auto native = FunctionCast(wrapTGLEDPFastsetMode, self->orgTGLRetainedMode);
+	if (reinterpret_cast<uintptr_t>(__builtin_return_address(0)) != self->tglRetainedModeCaller ||
+		!controller || controller != self->tglObservationController || !fb || !path || !timing || !params ||
+		field<void *>(fb, 0x1d0) != controller)
+		return native(controller, fb, path, params, timing, scaler);
+	const bool rgb = field<uint16_t>(timing, 0x88) == 1;
+	auto wanted = static_cast<uint32_t *>(params);
+	if (rgb) prepareDisplay12RGBMode(controller, path, wanted, false);
+	const bool update = native(controller, fb, path, params, timing, scaler);
+	if (!update) {
+		if (rgb) prepareDisplay12RGBMode(controller, path, wanted, true);
+		return false;
+	}
+	const auto pipe = field<uint32_t>(path, 0x3640);
+	const auto p3644 = field<uint32_t>(path, 0x3644);
+	const auto fb44de = field<uint8_t>(fb, 0x44de);
+	void *port = field<void *>(path, 0x3648);
+	const auto ddi = tglPanelDepthPort(port);
+	auto access = field<void *>(controller, 0xc40);
+	if (pipe != 0 || ddi > 1 || !access || !self->orgTGLRegisterRead || !self->orgTGLRegisterWrite || !self->orgTGLReadAUX) {
+		SYSLOG("igfx", "TGLFastset skip pipe=%u ddi=%u p3644=%u fb44de=%u access=%d", pipe, ddi, p3644, fb44de, access != nullptr);
+		return true;
+	}
+	const auto read = [&](uint32_t reg) { return FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead)(access, reg); };
+	const auto power = read(0x45404);
+	const auto conf = read(0x70008);
+	const auto func = read(0x60400);
+	const auto f2 = read(0x60404);
+	const auto buf = read(0x64000 + ddi * 0x100);
+	const auto clk = read(0x46140);
+	const auto tp = read(0x60540);
+	const auto pp = read(0xC7200);
+	const auto cdclk = read(0x46070);
+	const auto dbuf = read(0x45008);
+	const auto dsc1 = read(0x78000);
+	const auto dsc2 = read(0x78004);
+	const auto mux = read(0x164280);
+	const auto pipeMisc = read(0x70030);
+	const uint32_t t[6] {read(0x60000), read(0x60004), read(0x60008), read(0x6000C), read(0x60010), read(0x60014)};
+	const auto linkM = read(0x60040), linkN = read(0x60044), dataM = read(0x60030), dataN = read(0x60034);
+	const unsigned lanes = ((func >> 1) & 7) + 1;
+	const unsigned liveDepth = (func >> 20) & 7;
+	uint32_t reject = 0;
+	if ((power & 1U) == 0 || (conf & 0xC0000000U) != 0xC0000000U) reject |= 0x4;
+	if (!(func & 0x80000000U) || ((func >> 27) & 15) != ddi + 1 || ((func >> 24) & 7) != 2 ||
+		liveDepth > 2 || f2 != 0 || (lanes != 1 && lanes != 2 && lanes != 4)) reject |= 0x8;
+	if ((buf & 0x80000080U) != 0x80000000U || ((buf >> 1) & 7) + 1 != lanes || (clk >> 28) != ddi + 1) reject |= 0x10;
+	if ((tp & 0x80000700U) != 0x80000300U) reject |= 0x20;
+	if (!(pp & 0x80000000U) || (cdclk & 0xC0000000U) != 0xC0000000U || !(dbuf & 0x40000000U)) reject |= 0x40;
+	if ((t[0] & 0x3FFFU) != (wanted[4] & 0x3FFFU) || (t[3] & 0x1FFFU) != (wanted[7] & 0x1FFFU)) reject |= 0x80;
+	if ((dsc1 & 0x80000000U) || !rgb) reject |= 0x100;
+	const auto aux = [&](uint32_t reg, void *out, uint32_t size) { return !wrapTGLReadAUX(port, reg, out, size); };
+	uint8_t rev = 0, dscCap = 0, dscEn = 0, dp100[3] {}, dp202[3] {};
+	if (!aux(0, &rev, 1) || !aux(0x100, dp100, sizeof(dp100)) || !aux(0x202, dp202, sizeof(dp202)))
+		reject |= 0x200;
+	else {
+		if (rev >= 0x14 && aux(0x60, &dscCap, 1) && (dscCap & 1) && (!aux(0x160, &dscEn, 1) || (dscEn & 1)))
+			reject |= 0x100;
+		if ((dp100[1] & 0x1F) != lanes || (dp100[2] & 0x2F) != 0 || !(dp202[2] & 1)) reject |= 0x200;
+		for (unsigned i = 0; i < lanes; ++i)
+			if (((dp202[i / 2] >> (4 * (i % 2))) & 7) != 7) reject |= 0x200;
+	}
+	const auto sel = (mux >> (2 * ddi)) & 3;
+	const auto pll = sel <= 1 ? read(0x46010 + 4 * sel) : 0;
+	const unsigned refs[] {24000, 19200, 38400};
+	const unsigned ref = read(0x51004) >> 29;
+	const uint32_t symbolKHz = (ref < 3 && sel <= 1 && !(mux & (1U << (10 + ddi))) && (pll & 0xCC000000U) == 0xCC000000U)
+		? Display13Handoff::comboRate(refs[ref], read(0x164284 + 8 * sel), read(0x164288 + 8 * sel)) : 0;
+	uint32_t sinkKHz = dp100[0] * 27000U;
+	if (!sinkKHz) {
+		uint8_t idx = 0, entry[2] {};
+		if (aux(0x115, &idx, 1) && idx <= 7 && aux(0x10 + 2 * idx, entry, 2))
+			sinkKHz = (static_cast<uint32_t>(entry[1]) << 8 | entry[0]) * 20U;
+	}
+	const unsigned bpc[] {8, 10, 6};
+	const uint64_t reqHz = field<uint64_t>(timing, 0x28);
+	if (!symbolKHz || !sinkKHz || !reqHz || liveDepth > 2 ||
+		symbolKHz + 1 < sinkKHz || sinkKHz + 1 < symbolKHz ||
+		reqHz * 3ULL * bpc[liveDepth] > static_cast<uint64_t>(sinkKHz) * 1000ULL * 8ULL * lanes)
+		reject |= 0x400;
+	SYSLOG("igfx", "TGLFastset rej=%x ddi=%u p3644=%u fb44de=%u conf=%x func=%x->%x buf=%x tp=%x pp=%x dsc=%x dp100=%02x.%02x.%02x dp202=%02x.%02x.%02x dscEn=%02x sym=%u/%u t=%x/%x",
+		reject, ddi, p3644, fb44de, conf, func, wanted[1], buf, tp, pp, dsc1,
+		dp100[0], dp100[1], dp100[2], dp202[0], dp202[1], dp202[2], dscEn, symbolKHz, sinkKHz, t[0], t[3]);
+	if (reject) return true;
+	const unsigned msaBits[] {0x20, 0x40, 0};
+	wanted[1] = func;
+	wanted[3] = (wanted[3] & ~0xE0U) | msaBits[liveDepth];
+	for (unsigned i = 0; i < 6; ++i) wanted[4 + i] = t[i];
+	wanted[12] = (wanted[12] & ~0xFCU) | (pipeMisc & 0xFCU);
+	wanted[14] = linkM; wanted[15] = linkN;
+	wanted[16] = dataM; wanted[17] = dataN;
+	if (prepareDisplay12RGBMode(controller, path, wanted, true)) {
+		SYSLOG("igfx", "TGLFastset rgb-sync rejected");
+		return true;
+	}
+	const uint64_t linkHz = static_cast<uint64_t>(sinkKHz) * 1000ULL;
+	memcpy(static_cast<uint8_t *>(fb) + 0x4358, &linkHz, sizeof(linkHz));
+	if (p3644 == 1) *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(path) + 0x3644) = 2;
+	static uint32_t keptCount {};
+	IORegistryEntry::getRegistryRoot()->setProperty("TGLEDPFastsetKept", __sync_add_and_fetch(&keptCount, 1), 32);
+	SYSLOG("igfx", "TGLFastset KEPT live link count=%u func=%x bpc=%u", keptCount, func, bpc[liveDepth]);
+	return false;
+}
+
 
 
 uint32_t XE::wrapTGLGPUCapability(void *controller, void *output) {
@@ -20322,6 +20436,18 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 	tglTrainingScopes.leave(token);
  tglAUXRecord(port,10,true,r,0,0);
 	SYSLOG("igfx", "TGL330 port-training return result=%x", r);
+	if (r && (tglhTraceEnabled || callbackXE->tglEDPFastsetRequested) && port) {
+		auto pb = static_cast<uint8_t *>(port);
+		uint8_t dp100[3] {}, dp202[6] {};
+		if (callbackXE->orgTGLReadAUX) {
+			FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, 0x100, dp100, sizeof(dp100));
+			FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, 0x202, dp202, sizeof(dp202));
+		}
+		SYSLOG("igfx", "TGL330 port-training detail err=%u lanes=%u rate=%x dp100=%02x.%02x.%02x dp202=%02x.%02x.%02x adj=%02x.%02x",
+			request ? *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(request) + 0x38) : 0U,
+			*reinterpret_cast<uint32_t *>(pb + 0x124), *reinterpret_cast<uint32_t *>(pb + 0x128),
+			dp100[0], dp100[1], dp100[2], dp202[0], dp202[1], dp202[2], dp202[4], dp202[5]);
+	}
 	static uint32_t count {};
 	IORegistryEntry::getRegistryRoot()->setProperty("TGLQuietTrainingCalls",
 		__sync_add_and_fetch(&count, 1), 32);
