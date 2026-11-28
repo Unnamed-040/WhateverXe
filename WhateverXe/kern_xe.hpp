@@ -809,6 +809,8 @@ private:
 	mach_vm_address_t orgTGLFBDisable {}, orgTGLReleaseResources {}, orgTGLCommitResources {};
 	mach_vm_address_t orgTGLAttachPath {}, orgTGLTestResources {};
 	mach_vm_address_t orgTGLSetupDisplayTiming {}, orgTGLHWSetMode {};
+	bool tglEDPFastsetRequested {};
+	static bool wrapTGLEDPFastsetMode(void *controller, void *fb, void *path, void *params, const void *timing, void *scaler);
 	static void wrapTGLFreeResources(void *fb);
 	static void wrapTGLFreePathResources(void *fb, void *path);
 	static bool wrapTGLAllocateResources(void *fb);
